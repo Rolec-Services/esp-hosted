@@ -61,32 +61,101 @@ MODULE_PARM_DESC(ota_file, "Ota file to update ESP firmware");
 
 static void deinit_adapter(void);
 
-static void esp_resolve_reset_gpio(void)
+/*
+ * EN of the ESP32, as the "reset" line: logical 1 holds the ESP32 in reset
+ * (EN low), logical 0 lets it run. From the DT node's reset-gpios, whose
+ * flags say how EN is wired (GPIO_ACTIVE_LOW for EN straight on a GPIO), or
+ * from the legacy resetpin parameter (a GPIO number, EN active low). The
+ * line is requested, so nothing else can drive it while the driver is
+ * loaded.
+ */
+static struct gpio_desc *reset_gpiod;
+
+/*
+ * The ESP32's boot strap (IO28 on the ESP32-C5), as the optional "boot"
+ * line: logical 1 starts the ROM download mode at reset, logical 0 boots the
+ * firmware from flash. The strap is read only when EN rises, so the driver
+ * holds it at 0 across its reset and while loaded; a leftover download-mode
+ * level would otherwise keep the firmware from starting. Flashing over USB
+ * unloads the driver first.
+ */
+static struct gpio_desc *boot_gpiod;
+
+static void esp_get_boot_gpio(struct device_node *np)
 {
-	struct device_node *np = NULL;
-	int dt_reset_gpio;
+	struct gpio_desc *desc;
 
-	if (resetpin != HOST_GPIO_PIN_INVALID)
+	desc = fwnode_gpiod_get_index(of_fwnode_handle(np), "boot", 0,
+				      GPIOD_OUT_LOW, "esp32-boot");
+	if (IS_ERR(desc)) {
+		if (PTR_ERR(desc) != -ENOENT)
+			esp_warn("failed to get boot-gpios from DT: %ld\n", PTR_ERR(desc));
 		return;
+	}
+	boot_gpiod = desc;
+	esp_info("host boot GPIO from DT, active_%s\n",
+		 gpiod_is_active_low(boot_gpiod) ? "low" : "high");
+}
 
-	np = of_find_compatible_node(NULL, NULL, ESP_HOSTED_DT_COMPAT);
-	if (np) {
-		dt_reset_gpio = of_get_named_gpio(np, "reset-gpios", 0);
-		of_node_put(np);
+static void esp_get_gpios(void)
+{
+	struct device_node *np;
+	struct gpio_desc *desc;
+	int ret;
 
-		if (dt_reset_gpio >= 0) {
-			resetpin = dt_reset_gpio;
-			esp_info("host resetpin (%d) from DT\n", resetpin);
+	if (resetpin != HOST_GPIO_PIN_INVALID) {
+		if (!gpio_is_valid(resetpin)) {
+			esp_warn("host resetpin (%d) configured is invalid GPIO\n", resetpin);
 			return;
 		}
+		/* Starts with EN high: the ESP32 keeps running until esp_reset() */
+		ret = gpio_request_one(resetpin, GPIOF_OUT_INIT_HIGH, "esp32-reset");
+		if (ret) {
+			esp_warn("failed to request host resetpin (%d): %d\n", resetpin, ret);
+			return;
+		}
+		reset_gpiod = gpio_to_desc(resetpin);
+		if (reset_gpio_active_low)
+			gpiod_toggle_active_low(reset_gpiod);
+		esp_info("host resetpin (%d) configured, active_%s\n",
+			 resetpin, reset_gpio_active_low ? "low" : "high");
+		return;
 	}
 
-	if (!gpio_is_valid(resetpin)) {
-		esp_warn("host resetpin (%d) configured is invalid GPIO\n", resetpin);
-		resetpin = HOST_GPIO_PIN_INVALID;
+	np = of_find_compatible_node(NULL, NULL, ESP_HOSTED_DT_COMPAT);
+	if (!np) {
+		esp_warn("no %s DT node and no resetpin: ESP32 is not reset\n",
+			 ESP_HOSTED_DT_COMPAT);
+		return;
 	}
-	esp_info("host resetpin (%d) configured, active_%s\n",
-		 resetpin, reset_gpio_active_low ? "low" : "high");
+	esp_get_boot_gpio(np);
+
+	/* GPIOD_OUT_LOW: deasserted, the ESP32 keeps running until esp_reset() */
+	desc = fwnode_gpiod_get_index(of_fwnode_handle(np), "reset", 0,
+				      GPIOD_OUT_LOW, "esp32-reset");
+	of_node_put(np);
+	if (IS_ERR(desc)) {
+		if (PTR_ERR(desc) == -ENOENT)
+			esp_warn("DT node has no reset-gpios: ESP32 is not reset\n");
+		else
+			esp_warn("failed to get reset-gpios from DT: %ld\n", PTR_ERR(desc));
+		return;
+	}
+	reset_gpiod = desc;
+	esp_info("host reset GPIO from DT, active_%s\n",
+		 gpiod_is_active_low(reset_gpiod) ? "low" : "high");
+}
+
+static void esp_put_gpios(void)
+{
+	/* Released deasserted: the line keeps EN high, the ESP32 keeps running */
+	if (reset_gpiod)
+		gpiod_put(reset_gpiod);
+	reset_gpiod = NULL;
+	/* Released at 0: the strap stays at "boot from flash" */
+	if (boot_gpiod)
+		gpiod_put(boot_gpiod);
+	boot_gpiod = NULL;
 }
 
 
@@ -1121,42 +1190,49 @@ static void deinit_adapter(void)
 		destroy_workqueue(adapter.if_rx_workqueue);
 }
 
+static DEFINE_MUTEX(reset_lock);
+
 static void esp_reset(void)
 {
-	struct gpio_desc *reset_gpiod;
-	int inactive_level;
-	int assert_level;
-
-	esp_resolve_reset_gpio();
-
-	if (resetpin == HOST_GPIO_PIN_INVALID)
+	if (!reset_gpiod)
 		return;
 
-	reset_gpiod = gpio_to_desc(resetpin);
-	if (!reset_gpiod) {
-		esp_warn("failed to convert host resetpin (%d) to descriptor\n", resetpin);
-		return;
-	}
+	mutex_lock(&reset_lock);
 
-	/* Keep existing pulse behavior: drive line high, then low, then release. */
-	gpiod_direction_output(reset_gpiod, 0);
-	udelay(200);
+	/* EN low for 1 ms (the ESP32 needs at least 50 us), then high: the
+	 * ESP32 boots when EN rises. The line may be on an I2C expander, so
+	 * sleeping calls only.
+	 */
 	gpiod_set_value_cansleep(reset_gpiod, 1);
-	udelay(200);
-	gpiod_direction_output(reset_gpiod, 0);
-    udelay(50);
-	gpiod_direction_input(reset_gpiod);
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(reset_gpiod, 0);
+	mutex_unlock(&reset_lock);
 
 	esp_dbg("Triggering ESP reset.\n");
+}
+
+/*
+ * Reset the ESP32 while the driver stays loaded (debugfs esp32/reset). The
+ * firmware boots again and sends its boot-up event, on which the driver
+ * drops its old state and sets up the interfaces again
+ * (process_event_esp_bootup()).
+ */
+int esp_reset_device(void)
+{
+	if (!reset_gpiod)
+		return -ENODEV;
+	esp_info("ESP32 reset requested\n");
+	esp_reset();
+	return 0;
 }
 
 static int __init esp_init(void)
 {
 	int ret = 0;
 	struct esp_adapter *adapter = NULL;
-	struct gpio_desc *reset_gpiod;
 
 	/* Reset ESP, Clean start ESP */
+	esp_get_gpios();
 	esp_reset();
 	msleep(200);
 
@@ -1165,6 +1241,7 @@ static int __init esp_init(void)
 	if (!adapter)
 	{
 		esp_err("Failed to init adapter\n");
+		esp_put_gpios();
 		return -EFAULT;
 	}
 
@@ -1173,16 +1250,9 @@ static int __init esp_init(void)
 
 	if (ret != 0) {
 		deinit_adapter();
+		esp_put_gpios();
 		return ret;
 	}
-
-	reset_gpiod = gpio_to_desc(resetpin);
-	if (!reset_gpiod) {
-		esp_warn("failed to convert host resetpin (%d) to descriptor\n", resetpin);
-		return -EFAULT;
-	}
-	/* enable the ESP device */
-	gpiod_direction_output(reset_gpiod, 1);
 
 	ret = debugfs_init();
 
@@ -1206,6 +1276,7 @@ static void __exit esp_exit(void)
 	esp_deinit_interface_layer();
 	deinit_adapter();
 	debugfs_exit();
+	esp_put_gpios();
 }
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Amey Inamdar <amey.inamdar@espressif.com>");

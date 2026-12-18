@@ -7,6 +7,7 @@
 #define DEBUGFS_DIR_NAME "esp32"
 #define LOG_LEVEL "log_level"
 #define VERSION "version"
+#define RESET "reset"
 
 #define DEBUGFS_TODO 0
 
@@ -23,6 +24,7 @@ struct esp32_debugfs {
 	struct dentry *debugfs_dir;
 	struct dentry *log_level_file; /* log level for host dmesg */
 	struct dentry *version;
+	struct dentry *reset;
 #if DEBUGFS_TODO
 	struct dentry *host_log_level_file; /* log level for host logs in debugfs logger */
 	struct dentry *host_log_file; /* debugfs host logger */
@@ -200,6 +202,27 @@ static const struct file_operations version_ops = {
 	.read = version_read,
 };
 
+// Write 1 (or y) to pulse EN: the ESP32 reboots, the driver stays loaded
+static ssize_t reset_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
+{
+	bool reset;
+	int ret;
+
+	ret = kstrtobool_from_user(buf, count, &reset);
+	if (ret)
+		return ret;
+	if (reset) {
+		ret = esp_reset_device();
+		if (ret)
+			return ret;
+	}
+	return count;
+}
+
+static const struct file_operations reset_ops = {
+	.write = reset_write,
+};
+
 // Module initialization function
 int debugfs_init(void)
 {
@@ -223,6 +246,12 @@ int debugfs_init(void)
 	debugfs->version = debugfs_create_file(VERSION, 0644, debugfs->debugfs_dir, NULL, &version_ops);
 	if (!debugfs->version) {
 		esp_err("Failed to create debugfs %s file\n", VERSION);
+		goto cleanup;
+	}
+
+	debugfs->reset = debugfs_create_file(RESET, 0200, debugfs->debugfs_dir, NULL, &reset_ops);
+	if (!debugfs->reset) {
+		esp_err("Failed to create debugfs %s file\n", RESET);
 		goto cleanup;
 	}
 
@@ -279,6 +308,10 @@ void debugfs_exit(void)
 	if (debugfs->version) {
 		debugfs_remove(debugfs->version);
 		debugfs->version = NULL;
+	}
+	if (debugfs->reset) {
+		debugfs_remove(debugfs->reset);
+		debugfs->reset = NULL;
 	}
 	if (debugfs->debugfs_dir) {
 		debugfs_remove(debugfs->debugfs_dir);
