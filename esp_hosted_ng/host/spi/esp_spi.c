@@ -152,65 +152,52 @@ static int esp_spi_parse_dt(struct esp_spi_dt_config *dt_cfg)
 	return 0;
 }
 
+/*
+ * Handshake and DataReady are requested as inputs, so nothing else can
+ * drive them. Their value is read with the flags of the DT's gpios cell
+ * (GPIO_ACTIVE_HIGH for both); the interrupt edge comes from
+ * handshake-irq-type and dataready-irq-type.
+ */
+static struct gpio_desc *esp_spi_get_input_gpio(struct device_node *np,
+		const char *con_id, const char *label)
+{
+	struct gpio_desc *desc;
+
+	desc = fwnode_gpiod_get_index(of_fwnode_handle(np), con_id, 0, GPIOD_IN, label);
+	if (IS_ERR(desc)) {
+		esp_err("Failed to get %s-gpios from DT, err:%ld\n", con_id, PTR_ERR(desc));
+		return desc;
+	}
+	if (gpiod_is_active_low(desc))
+		esp_warn("%s-gpios is active low in DT: its value is inverted\n", con_id);
+	return desc;
+}
+
 static int esp_spi_init_gpios_from_dt(struct device_node *np)
 {
-	int handshake_gpio;
-	int dataready_gpio;
-	int ret;
+	struct gpio_desc *desc;
 
 	if (!np)
 		return -EINVAL;
 
-	handshake_gpio = of_get_named_gpio(np, "handshake-gpios", 0);
-	if (handshake_gpio < 0) {
-		esp_err("Failed to resolve handshake-gpios from DT, err:%d\n", handshake_gpio);
-		return handshake_gpio;
-	}
-	esp_info("Handshake GPIO: %d\n", handshake_gpio);
-
+	desc = esp_spi_get_input_gpio(np, "handshake", "esp32-handshake");
+	if (IS_ERR(desc))
+		return PTR_ERR(desc);
+	spi_context.handshake_gpiod = desc;
 	spi_context.handshake_irq_trig =
 		esp_spi_irq_trigger_from_dt(np, "handshake-irq-type");
-
-	spi_context.handshake_gpiod = gpio_to_desc(handshake_gpio);
-	if (!spi_context.handshake_gpiod) {
-		esp_err("Failed to convert handshake GPIO to descriptor\n");
-		return -EINVAL;
-	}
-
-	ret = gpiod_direction_input(spi_context.handshake_gpiod);
-	if (ret) {
-		esp_err("Failed to set handshake GPIO direction, err:%d\n", ret);
-		spi_context.handshake_gpiod = NULL;
-		return ret;
-	}
 	set_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags);
 
-	dataready_gpio = of_get_named_gpio(np, "dataready-gpios", 0);
-	if (dataready_gpio < 0) {
-		esp_err("Failed to resolve dataready-gpios from DT, err:%d\n", dataready_gpio);
-		clear_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags);
+	desc = esp_spi_get_input_gpio(np, "dataready", "esp32-dataready");
+	if (IS_ERR(desc)) {
+		gpiod_put(spi_context.handshake_gpiod);
 		spi_context.handshake_gpiod = NULL;
-		return dataready_gpio;
+		clear_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags);
+		return PTR_ERR(desc);
 	}
+	spi_context.dataready_gpiod = desc;
 	spi_context.dataready_irq_trig =
 		esp_spi_irq_trigger_from_dt(np, "dataready-irq-type");
-
-	spi_context.dataready_gpiod = gpio_to_desc(dataready_gpio);
-	if (!spi_context.dataready_gpiod) {
-		esp_err("Failed to convert dataready GPIO to descriptor\n");
-		clear_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags);
-		spi_context.handshake_gpiod = NULL;
-		return -EINVAL;
-	}
-
-	ret = gpiod_direction_input(spi_context.dataready_gpiod);
-	if (ret) {
-		esp_err("Failed to set dataready GPIO direction, err:%d\n", ret);
-		clear_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags);
-		spi_context.handshake_gpiod = NULL;
-		spi_context.dataready_gpiod = NULL;
-		return ret;
-	}
 	set_bit(ESP_SPI_GPIO_DR_REQUESTED, &spi_context.spi_flags);
 
 	return 0;
@@ -868,11 +855,13 @@ static void cleanup_spi_gpio(void)
 	}
 
 	if (test_bit(ESP_SPI_GPIO_DR_REQUESTED, &spi_context.spi_flags)) {
+		gpiod_put(spi_context.dataready_gpiod);
 		spi_context.dataready_gpiod = NULL;
 		clear_bit(ESP_SPI_GPIO_DR_REQUESTED, &spi_context.spi_flags);
 	}
 
 	if (test_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags)) {
+		gpiod_put(spi_context.handshake_gpiod);
 		spi_context.handshake_gpiod = NULL;
 		clear_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags);
 	}
