@@ -113,6 +113,9 @@ struct esp_adapter {
 	struct command_node     *cmd_pool;
 	struct list_head        cmd_free_queue;
 	spinlock_t              cmd_free_queue_lock;
+	/* Nodes taken from cmd_free_queue and not recycled yet. Teardown
+	 * waits for it to reach 0 before it frees cmd_pool. */
+	atomic_t                cmd_nodes_in_use;
 	struct list_head        cmd_pending_queue;
 	spinlock_t              cmd_pending_queue_lock;
 

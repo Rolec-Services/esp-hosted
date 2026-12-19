@@ -16,6 +16,8 @@
 #include "esp_stats.h"
 
 #define COMMAND_RESPONSE_TIMEOUT (5 * HZ)
+/* How long teardown waits for the command nodes in use to come back. */
+#define COMMAND_TEARDOWN_TIMEOUT (COMMAND_RESPONSE_TIMEOUT + 2 * HZ)
 u8 ap_bssid[MAC_ADDR_LEN];
 extern u32 raw_tp_mode;
 
@@ -39,6 +41,14 @@ static struct command_node *get_free_cmd_node(struct esp_adapter *adapter)
 
 	spin_lock_bh(&adapter->cmd_free_queue_lock);
 
+	/* esp_commands_teardown clears this under the same lock: once it has,
+	 * no new node leaves the pool it is about to free. */
+	if (!test_bit(ESP_CMD_INIT_DONE, &adapter->state_flags)) {
+		spin_unlock_bh(&adapter->cmd_free_queue_lock);
+		esp_err("command queue is shut down\n");
+		return NULL;
+	}
+
 	if (list_empty(&adapter->cmd_free_queue)) {
 		spin_unlock_bh(&adapter->cmd_free_queue_lock);
 		esp_err("No free cmd node found\n");
@@ -47,6 +57,7 @@ static struct command_node *get_free_cmd_node(struct esp_adapter *adapter)
 	cmd_node = list_first_entry(&adapter->cmd_free_queue,
 				    struct command_node, list);
 	list_del(&cmd_node->list);
+	atomic_inc(&adapter->cmd_nodes_in_use);
 	spin_unlock_bh(&adapter->cmd_free_queue_lock);
 
 	cmd_node->cmd_skb = esp_if_alloc_skb(adapter, ESP_SIZE_OF_CMD_NODE);
@@ -247,6 +258,19 @@ static void recycle_cmd_node(struct esp_adapter *adapter,
 	spin_lock_bh(&adapter->cmd_free_queue_lock);
 	list_add_tail(&cmd_node->list, &adapter->cmd_free_queue);
 	spin_unlock_bh(&adapter->cmd_free_queue_lock);
+
+	/* The last node back wakes esp_commands_teardown. */
+	if (atomic_dec_and_test(&adapter->cmd_nodes_in_use))
+		wake_up_all(&adapter->wait_for_cmd_resp);
+}
+
+/* Put a node into the free queue the first time, without counting it. */
+static void add_free_cmd_node(struct esp_adapter *adapter,
+		struct command_node *cmd_node)
+{
+	spin_lock_bh(&adapter->cmd_free_queue_lock);
+	list_add_tail(&cmd_node->list, &adapter->cmd_free_queue);
+	spin_unlock_bh(&adapter->cmd_free_queue_lock);
 }
 
 
@@ -268,25 +292,48 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 
 	adapter = priv->adapter;
 
-	/* wait for command response */
+	/* Wait for the response. esp_commands_teardown clears
+	 * ESP_CMD_INIT_DONE and wakes us, so that unload doesn't wait out the
+	 * timeout; it frees cmd_pool only after this node is recycled below. */
 	ret = wait_event_interruptible_timeout(adapter->wait_for_cmd_resp,
-			adapter->cmd_resp == cmd_node->cmd_code, COMMAND_RESPONSE_TIMEOUT);
-
-	if (!test_bit(ESP_DRIVER_ACTIVE, &adapter->state_flags))
-		return 0;
-
-	if (ret == 0) {
-		esp_err("Command[0x%X] timed out\n", cmd_node->cmd_code);
-		ret = -EINVAL;
-	} else {
-		esp_verbose("Resp for command [0x%X]\n", cmd_node->cmd_code);
-		ret = 0;
-	}
+			adapter->cmd_resp == cmd_node->cmd_code ||
+			!test_bit(ESP_CMD_INIT_DONE, &adapter->state_flags),
+			COMMAND_RESPONSE_TIMEOUT);
 
 	spin_lock_bh(&adapter->cmd_lock);
-	adapter->cur_cmd = NULL;
-	adapter->cmd_resp = 0;
+	if (adapter->cmd_resp == cmd_node->cmd_code && cmd_node->resp_skb) {
+		esp_verbose("Resp for command [0x%X]\n", cmd_node->cmd_code);
+		ret = 0;
+	} else if (ret < 0) {
+		esp_info("Command[0x%X] interrupted\n", cmd_node->cmd_code);
+		ret = -EINTR;
+	} else if (!test_bit(ESP_CMD_INIT_DONE, &adapter->state_flags)) {
+		esp_verbose("Command[0x%X] aborted, driver going down\n", cmd_node->cmd_code);
+		ret = -ESHUTDOWN;
+	} else {
+		esp_err("Command[0x%X] timed out\n", cmd_node->cmd_code);
+		ret = -ETIMEDOUT;
+	}
+	/* Release the command slot only if it's still ours: a late response
+	 * then finds no command and is dropped. */
+	if (adapter->cur_cmd == cmd_node) {
+		adapter->cur_cmd = NULL;
+		adapter->cmd_resp = 0;
+	}
 	spin_unlock_bh(&adapter->cmd_lock);
+
+	/* Let the next queued command go now that the slot is free. The work
+	 * process_cmd_resp queued may have run while it was still taken.
+	 * cmd_wq lives until every node is back, and we still hold one. */
+	if (adapter->cmd_wq)
+		queue_work(adapter->cmd_wq, &adapter->cmd_work);
+
+	if (ret == -ESHUTDOWN || ret == -EINTR) {
+		if (cmd_node->cmd_code == CMD_SCAN_REQUEST)
+			ESP_MARK_SCAN_DONE(priv, false);
+		recycle_cmd_node(adapter, cmd_node);
+		return ret;
+	}
 
 	switch (cmd_node->cmd_code) {
 
@@ -402,7 +449,7 @@ static int alloc_esp_cmd_pool(struct esp_adapter *adapter)
 
 		cmd_pool[i].cmd_skb = NULL;
 		cmd_pool[i].resp_skb = NULL;
-		recycle_cmd_node(adapter, &cmd_pool[i]);
+		add_free_cmd_node(adapter, &cmd_pool[i]);
 	}
 
 	return 0;
@@ -609,12 +656,26 @@ int process_cmd_resp(struct esp_adapter *adapter, struct sk_buff *skb)
 		return -1;
 	}
 
+	if (((struct command_header *) skb->data)->cmd_code != adapter->cur_cmd->cmd_code) {
+		/* A late response to a command that already timed out. */
+		esp_info("Dropping resp for cmd[0x%X], waiting for [0x%X]\n",
+			 ((struct command_header *) skb->data)->cmd_code,
+			 adapter->cur_cmd->cmd_code);
+		dev_kfree_skb_any(skb);
+		spin_unlock_bh(&adapter->cmd_lock);
+		return -1;
+	}
+
+	if (adapter->cur_cmd->resp_skb)
+		dev_kfree_skb_any(adapter->cur_cmd->resp_skb);
 	adapter->cur_cmd->resp_skb = skb;
 	adapter->cmd_resp = adapter->cur_cmd->cmd_code;
+	/* Under cmd_lock: the waiter can't recycle cur_cmd yet, so teardown
+	 * hasn't destroyed cmd_wq. */
+	queue_work(adapter->cmd_wq, &adapter->cmd_work);
 	spin_unlock_bh(&adapter->cmd_lock);
 
 	wake_up_interruptible(&adapter->wait_for_cmd_resp);
-	queue_work(adapter->cmd_wq, &adapter->cmd_work);
 
 	return 0;
 }
@@ -1137,6 +1198,7 @@ int cmd_assoc_request(struct esp_wifi_device *priv,
 
 	if (!priv->assoc_req_ie) {
 		esp_err("Failed to allocate buffer for assoc request IEs\n");
+		recycle_cmd_node(adapter, cmd_node);
 		return -ENOMEM;
 	}
 
@@ -2082,7 +2144,28 @@ int esp_commands_teardown(struct esp_adapter *adapter)
 		return 0;
 
 	set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+
+	/* Under cmd_free_queue_lock, so that get_free_cmd_node hands out no
+	 * node after this. */
+	spin_lock_bh(&adapter->cmd_free_queue_lock);
 	clear_bit(ESP_CMD_INIT_DONE, &adapter->state_flags);
+	spin_unlock_bh(&adapter->cmd_free_queue_lock);
+
+	/* Callers sleeping in wait_and_decode_cmd_resp see ESP_CMD_INIT_DONE
+	 * cleared, give their node back and return. Wait for every node to
+	 * come back before freeing the pool they point into. */
+	wake_up_all(&adapter->wait_for_cmd_resp);
+	if (!wait_event_timeout(adapter->wait_for_cmd_resp,
+				!atomic_read(&adapter->cmd_nodes_in_use),
+				COMMAND_TEARDOWN_TIMEOUT)) {
+		/* Freeing the pool now would be a use-after-free: leak it. */
+		esp_err("%d command nodes still in use, leaking the command pool\n",
+			atomic_read(&adapter->cmd_nodes_in_use));
+		destroy_cmd_wq(adapter);
+		adapter->cmd_pool = NULL;
+		return 0;
+	}
+	/* No node is out, so nothing queues cmd_work any more. */
 	destroy_cmd_wq(adapter);
 	free_esp_cmd_pool(adapter);
 
@@ -2102,6 +2185,7 @@ int esp_commands_setup(struct esp_adapter *adapter)
 
 	INIT_LIST_HEAD(&adapter->cmd_pending_queue);
 	INIT_LIST_HEAD(&adapter->cmd_free_queue);
+	atomic_set(&adapter->cmd_nodes_in_use, 0);
 
 	spin_lock_init(&adapter->cmd_pending_queue_lock);
 	spin_lock_init(&adapter->cmd_free_queue_lock);
