@@ -16,6 +16,7 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 			      enum nl80211_iftype type,
 			      struct vif_params *params);
 int esp_add_wiphy(struct esp_adapter *adapter);
+int esp_sync_reg_domain(struct esp_adapter *adapter);
 int esp_remove_wiphy(struct esp_adapter *adapter);
 int esp_mark_disconnect(struct esp_wifi_device *priv, uint16_t reason,
 		uint8_t locally_disconnect);

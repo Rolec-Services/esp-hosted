@@ -489,6 +489,9 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 	}
 	set_bit(ESP_INIT_DONE, &adapter->state_flags);
 	print_capabilities(adapter->capabilities);
+	/* Runs in the events work, like the OTA commands above: may wait for the reply */
+	if (esp_sync_reg_domain(adapter))
+		esp_err("Failed to set the regulatory domain in the firmware\n");
 
 	return 0;
 }

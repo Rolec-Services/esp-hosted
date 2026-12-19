@@ -1203,6 +1203,15 @@ esp_default_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 	},
 };
 
+/*
+ * The country cfg80211 gave while the driver was still starting: wiphy_register()
+ * calls the notifier at once with the current regulatory domain, before there is
+ * an interface to send it on. wpa_supplicant setting the same country later is no
+ * change for cfg80211, so without this the firmware would keep its default
+ * country until the first disconnect resets the regulatory domain.
+ */
+static char esp_pending_alpha2[MAX_COUNTRY_LEN];
+
 static void esp_reg_notifier(struct wiphy *wiphy,
 			     struct regulatory_request *request)
 {
@@ -1216,7 +1225,11 @@ static void esp_reg_notifier(struct wiphy *wiphy,
 	}
 
 	if (!test_bit(ESP_INIT_DONE, &adapter->state_flags)) {
-		esp_info("Driver init is ongoing\n");
+		esp_pending_alpha2[0] = request->alpha2[0];
+		esp_pending_alpha2[1] = request->alpha2[1];
+		esp_pending_alpha2[2] = '\0';
+		esp_info("Driver init is ongoing, country %s sent once it is done\n",
+			 esp_pending_alpha2);
 		return;
 	}
 	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags)) {
@@ -1256,6 +1269,23 @@ static void esp_reg_notifier(struct wiphy *wiphy,
 		strscpy(priv->country_code, request->alpha2, MAX_COUNTRY_LEN);
 		cmd_set_reg_domain(priv);
 	}
+}
+
+/* Sends the country held back while the driver was starting, see above */
+int esp_sync_reg_domain(struct esp_adapter *adapter)
+{
+	struct esp_wifi_device *priv;
+
+	if (!adapter || !esp_pending_alpha2[0])
+		return 0;
+	priv = adapter->priv[0];
+	if (!priv)
+		return -ENODEV;
+
+	strscpy(priv->country_code, esp_pending_alpha2, MAX_COUNTRY_LEN);
+	esp_pending_alpha2[0] = '\0';
+	esp_info("Setting regulatory domain %s in the firmware\n", priv->country_code);
+	return cmd_set_reg_domain(priv);
 }
 
 int esp_add_wiphy(struct esp_adapter *adapter)
