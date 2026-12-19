@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #include "sdkconfig.h"
+#include <inttypes.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -394,7 +395,7 @@ static bool get_next_tx_buffer(interface_buffer_handle_t *buf_handle)
     /* Create empty dummy buffer */
     sendbuf = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_DMA);
     if (!sendbuf) {
-        ESP_LOGE(TAG, "Failed to allocate memory for dummy transaction");
+        /* queue_next_transaction() retries and logs */
         return false;
     }
 
@@ -412,6 +413,20 @@ static bool get_next_tx_buffer(interface_buffer_handle_t *buf_handle)
 
     return true;
 }
+
+/*
+ * How long the SPI post-process task waits for room in spi_rx_queue. It must
+ * not wait forever: while it waits it doesn't queue the next SPI transaction,
+ * so the handshake line stays low and the host can't drain spi_tx_queue
+ * either. The task emptying spi_rx_queue can itself be blocked sending a
+ * reply into a full spi_tx_queue, and then neither ever moves again. A data
+ * packet that finds no room is dropped (TCP resends it); control and HCI
+ * packets get longer, as dropping them costs the host a command timeout.
+ */
+#define SPI_RX_QUEUE_DATA_WAIT   pdMS_TO_TICKS(20)
+#define SPI_RX_QUEUE_CTRL_WAIT   pdMS_TO_TICKS(500)
+
+static uint32_t spi_rx_queue_full_drops;
 
 static int process_spi_rx(interface_buffer_handle_t *buf_handle)
 {
@@ -465,18 +480,51 @@ static int process_spi_rx(interface_buffer_handle_t *buf_handle)
     buf_handle->priv_buffer_handle = buf_handle->payload;
 
     if (header->if_type == ESP_INTERNAL_IF) {
-        ret = xQueueSend(spi_rx_queue[PRIO_Q_HIGH], buf_handle, portMAX_DELAY);
+        ret = xQueueSend(spi_rx_queue[PRIO_Q_HIGH], buf_handle, SPI_RX_QUEUE_CTRL_WAIT);
     } else if (header->if_type == ESP_HCI_IF) {
-        ret = xQueueSend(spi_rx_queue[PRIO_Q_MID], buf_handle, portMAX_DELAY);
+        ret = xQueueSend(spi_rx_queue[PRIO_Q_MID], buf_handle, SPI_RX_QUEUE_CTRL_WAIT);
     } else {
-        ret = xQueueSend(spi_rx_queue[PRIO_Q_LOW], buf_handle, portMAX_DELAY);
+        ret = xQueueSend(spi_rx_queue[PRIO_Q_LOW], buf_handle, SPI_RX_QUEUE_DATA_WAIT);
     }
 
     if (ret != pdTRUE) {
+        /* The caller frees the buffer */
+        spi_rx_queue_full_drops++;
+        if (header->if_type == ESP_INTERNAL_IF || header->if_type == ESP_HCI_IF ||
+            (spi_rx_queue_full_drops % 100) == 1)
+            ESP_LOGW(TAG, "spi_rx_queue full: dropped if_type %u pkt (%" PRIu32 " drops)",
+                     header->if_type, spi_rx_queue_full_drops);
         return -1;
     }
 
     return 0;
+}
+
+/*
+ * Queues the next SPI transaction, retrying until it is queued. Returning
+ * without one would leave the handshake line low for good: the host only
+ * clocks a transaction while it is high, so nothing would ever complete and
+ * call this again, and data already queued for the host (data ready high)
+ * would never go out. Allocations fail under load, when the RX buffers of
+ * earlier transactions still wait for Wi-Fi to send them; they are freed by
+ * other tasks, so waiting here frees them up.
+ *
+ * The buffers are allocated before a packet is taken off spi_tx_queue, so a
+ * failed allocation doesn't drop it.
+ */
+static uint32_t spi_queue_retries;
+
+static void *alloc_retry(size_t size, uint32_t caps, const char *what)
+{
+    void *p;
+
+    while (!(p = heap_caps_malloc(size, caps))) {
+        if ((spi_queue_retries++ % 1000) == 0)
+            ESP_LOGW(TAG, "No memory for %s (%u bytes), waiting (%" PRIu32 " retries)",
+                     what, (unsigned)size, spi_queue_retries);
+        vTaskDelay(1);
+    }
+    return p;
 }
 
 static void queue_next_transaction(void)
@@ -486,46 +534,22 @@ static void queue_next_transaction(void)
     esp_err_t ret = ESP_OK;
     interface_buffer_handle_t buf_handle = {0};
 
-    if (!get_next_tx_buffer(&buf_handle)) {
-        ESP_LOGE(TAG, "Failed to queue new transaction\r\n");
-        return;
-    }
-
-    spi_trans = heap_caps_malloc(sizeof(spi_slave_transaction_t), MALLOC_CAP_DMA);
-    if (!spi_trans) {
-        ESP_LOGE(TAG, "Failed to allocate spi_trans");
-        if (buf_handle.free_buf_handle) {
-            buf_handle.free_buf_handle(buf_handle.priv_buffer_handle);
-        }
-        return;
-    }
-
-    ctx = malloc(sizeof(spi_trans_ctx_t));
-    if (!ctx) {
-        ESP_LOGE(TAG, "Failed to allocate ctx");
-        if (buf_handle.free_buf_handle) {
-            buf_handle.free_buf_handle(buf_handle.priv_buffer_handle);
-        }
-        free(spi_trans);
-        return;
-    }
-
+    spi_trans = alloc_retry(sizeof(spi_slave_transaction_t), MALLOC_CAP_DMA, "spi_trans");
     memset(spi_trans, 0, sizeof(spi_slave_transaction_t));
+    ctx = alloc_retry(sizeof(spi_trans_ctx_t), MALLOC_CAP_DEFAULT, "ctx");
+    /* Attach Rx Buffer */
+    spi_trans->rx_buffer = alloc_retry(RX_BUF_SIZE, MALLOC_CAP_DMA, "RX buffer");
+    memset(spi_trans->rx_buffer, 0, RX_BUF_SIZE);
+
+    /* A queued packet, or a dummy buffer (allocated, so it may fail too) */
+    while (!get_next_tx_buffer(&buf_handle)) {
+        if ((spi_queue_retries++ % 1000) == 0)
+            ESP_LOGW(TAG, "No TX buffer, waiting (%" PRIu32 " retries)", spi_queue_retries);
+        vTaskDelay(1);
+    }
+
     ctx->free_buf_handle = buf_handle.free_buf_handle;
     ctx->priv_buffer_handle = buf_handle.priv_buffer_handle;
-
-    /* Attach Rx Buffer */
-    spi_trans->rx_buffer = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_DMA);
-    if (!spi_trans->rx_buffer) {
-        ESP_LOGE(TAG, "Failed to allocate RX buffer");
-        if (buf_handle.free_buf_handle) {
-            buf_handle.free_buf_handle(buf_handle.priv_buffer_handle);
-        }
-        free(ctx);
-        free(spi_trans);
-        return;
-    }
-    memset(spi_trans->rx_buffer, 0, RX_BUF_SIZE);
 
     /* Attach Tx Buffer */
     spi_trans->tx_buffer = buf_handle.payload;
@@ -537,7 +561,8 @@ static void queue_next_transaction(void)
     ret = spi_slave_queue_trans(ESP_SPI_CONTROLLER, spi_trans, portMAX_DELAY);
 
     if (ret != ESP_OK) {
-        ESP_LOGI(TAG, "Failed to queue next SPI transfer\n");
+        /* Not a resource problem (bad arguments): retrying won't help */
+        ESP_LOGE(TAG, "Failed to queue next SPI transfer: 0x%x", ret);
         free(spi_trans->rx_buffer);
         spi_trans->rx_buffer = NULL;
         if (ctx->free_buf_handle) {
