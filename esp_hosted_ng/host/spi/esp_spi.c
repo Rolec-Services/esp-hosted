@@ -498,15 +498,14 @@ static void esp_spi_work(struct work_struct *work)
 	}
 
 	/*
-	 * Handshake/dataready levels can change before this worker runs.
-	 * Do not abort if any TX work is already queued, otherwise command
-	 * requests can remain pending until timeout.
+	 * Handshake high means the ESP has a buffer queued on its SPI slave and
+	 * can take a transaction. Without it the ESP isn't listening: what we
+	 * send is lost (a command then times out, a data packet is
+	 * retransmitted by TCP) and nothing comes back. Wait for it; its rising
+	 * edge queues this work again, with whatever is in tx_q.
 	 */
-	if (!trans_ready && !rx_pending &&
-	    skb_queue_empty(&spi_context.tx_q[PRIO_Q_HIGH]) &&
-	    skb_queue_empty(&spi_context.tx_q[PRIO_Q_MID]) &&
-	    skb_queue_empty(&spi_context.tx_q[PRIO_Q_LOW])) {
-		esp_verbose("Handshake/dataready low, aborting SPI transaction\n");
+	if (!trans_ready) {
+		esp_verbose("Handshake low, ESP not ready for a transaction\n");
 		return;
 	}
 
